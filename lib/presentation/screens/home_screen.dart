@@ -37,8 +37,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   TargetLanguage _selectedTargetLanguage = TargetLanguage.en;
   SpeechProfile _selectedSpeechProfile = SpeechProfile.actionDonghua;
   ProcessingStrategy _selectedProcessingStrategy = ProcessingStrategy.parallel;
-  TranscriptionProviderType _selectedProvider = TranscriptionProviderType.gemini25Transcribe;
-  TranslationModelType _selectedTranslationModel = TranslationModelType.gemini25Flash;
+  bool _translateEnabled = true;
 
   bool _isProcessing = false;
   bool _isCancelled = false;
@@ -313,8 +312,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         targetLang: _selectedTargetLanguage,
         speechProfile: _selectedSpeechProfile,
         processingStrategy: _selectedProcessingStrategy,
-        providerType: _selectedProvider,
-        translationModel: _selectedTranslationModel,
+        translateEnabled: _translateEnabled,
+        autoRoute: true,
         tempWorkDir: tempDir.path,
         outputDir: outDir,
         resumeJobId: activeResumeId,
@@ -439,7 +438,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (_incompleteJob != null && !incompleteJobs.any((j) => j.id == _incompleteJob!.id)) {
       _incompleteJob = null;
     }
-    final keysState = ref.watch(apiKeysProvider);
+    final aiProviders = ref.watch(aiProvidersStreamProvider).valueOrNull ?? [];
+    final apiKeys = ref.watch(apiKeyEntriesStreamProvider).valueOrNull ?? [];
+    final cooldowns = ref.watch(cooldownsStreamProvider).valueOrNull ?? [];
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final activeKeysCount = apiKeys.where((k) => k.enabled && k.status != 'failing').length;
+    final activeCooldownCount = cooldowns.where((c) => c.expiresAtMs.toInt() > nowMs).length;
+    final activeProviderNames = aiProviders
+        .where((p) => p.enabled && apiKeys.any((k) => k.providerId == p.id && k.enabled && k.status != 'failing'))
+        .map((p) => p.name)
+        .toList();
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     final cardBg = isDark ? AppTheme.darkCard : AppTheme.lightCard;
@@ -587,11 +595,96 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             ),
             const SizedBox(height: 18),
 
+            // --- Auto-Router Readiness Banner ---
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: cardBg,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: activeKeysCount > 0
+                      ? AppTheme.accentCyan.withValues(alpha: 0.35)
+                      : Colors.orangeAccent.withValues(alpha: 0.5),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    activeKeysCount > 0 ? Icons.auto_awesome_rounded : Icons.vpn_key_off_rounded,
+                    color: activeKeysCount > 0 ? AppTheme.accentCyan : Colors.orangeAccent,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          activeKeysCount > 0
+                              ? 'Auto-Pilot Routing Active ($activeKeysCount keys)'
+                              : 'No API Keys Configured',
+                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: textPrimary),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          activeKeysCount > 0
+                              ? '${activeProviderNames.join(' • ')}${activeCooldownCount > 0 ? ' • $activeCooldownCount cooling down' : ''}'
+                              : 'Add Groq, Cloudflare, or Gemini keys in Settings to start.',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11, color: textSecondary),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 18),
+
+            // --- Translate Subtitles Toggle ---
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              decoration: BoxDecoration(
+                color: cardBg,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: borderCol),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.g_translate_rounded, color: AppTheme.accentCyan, size: 20),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Translate Subtitles',
+                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: textPrimary),
+                        ),
+                        Text(
+                          _translateEnabled
+                              ? 'Auto-routes translation across your fastest configured keys'
+                              : 'Keep subtitles in the original spoken language',
+                          style: TextStyle(fontSize: 11, color: textSecondary),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Switch(
+                    value: _translateEnabled,
+                    onChanged: (val) => setState(() => _translateEnabled = val),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 18),
+
             // --- Output Subtitle Language Selector (Searchable BottomSheet) ---
             _buildSectionTitle('Output Subtitle Language', Icons.subtitles_rounded, textPrimary),
             const SizedBox(height: 8),
             InkWell(
-              onTap: _selectedTranslationModel == TranslationModelType.none
+              onTap: !_translateEnabled
                   ? null
                   : () => _showTargetLanguagePickerModal(context),
               borderRadius: BorderRadius.circular(14),
@@ -606,28 +699,23 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   children: [
                     Icon(
                       Icons.subtitles_rounded,
-                      color: _selectedTranslationModel == TranslationModelType.none
-                          ? textSecondary
-                          : AppTheme.primaryViolet,
+                      color: !_translateEnabled ? textSecondary : AppTheme.primaryViolet,
                       size: 20,
                     ),
                     const SizedBox(width: 12),
                     Expanded(
                       child: Text(
-                        _selectedTranslationModel == TranslationModelType.none
+                        !_translateEnabled
                             ? 'Original Language (Translation Disabled)'
                             : _selectedTargetLanguage.displayName,
                         style: TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w600,
-                          color: _selectedTranslationModel == TranslationModelType.none
-                              ? textSecondary
-                              : textPrimary,
+                          color: !_translateEnabled ? textSecondary : textPrimary,
                         ),
                       ),
                     ),
-                    if (_selectedTranslationModel != TranslationModelType.none &&
-                        _selectedTargetLanguage == TargetLanguage.en) ...[
+                    if (_translateEnabled && _selectedTargetLanguage == TargetLanguage.en) ...[
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                         decoration: BoxDecoration(
@@ -641,55 +729,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       ),
                       const SizedBox(width: 8),
                     ],
-                    if (_selectedTranslationModel != TranslationModelType.none)
+                    if (_translateEnabled)
                       Icon(Icons.search_rounded, size: 20, color: textSecondary),
                   ],
                 ),
               ),
-            ),
-            const SizedBox(height: 22),
-
-            // --- AI Transcription Engine ---
-            _buildSectionTitle('Transcription Model (BYOK)', Icons.psychology_rounded, textPrimary),
-            const SizedBox(height: 8),
-            _buildProviderCard(
-              title: 'Google Gemini Flash',
-              subtitle: 'Multi-lingual contextual audio reasoning',
-              type: TranscriptionProviderType.gemini25Transcribe,
-              badge: 'Gemini 3',
-              icon: Icons.auto_awesome_rounded,
-              iconColor: Colors.cyanAccent,
-              hasKey: keysState.geminiKey?.isNotEmpty == true,
-              isDark: isDark,
-              cardBg: cardBg,
-              borderCol: borderCol,
-              textPrimary: textPrimary,
-            ),
-            _buildProviderCard(
-              title: 'Groq Whisper Large-v3',
-              subtitle: 'Near-instant cloud STT (<8s per chunk)',
-              type: TranscriptionProviderType.groqWhisperLargeV3,
-              badge: 'Ultra-Fast',
-              icon: Icons.bolt_rounded,
-              iconColor: Colors.amberAccent,
-              hasKey: keysState.groqKey?.isNotEmpty == true,
-              isDark: isDark,
-              cardBg: cardBg,
-              borderCol: borderCol,
-              textPrimary: textPrimary,
-            ),
-            _buildProviderCard(
-              title: 'Deepgram Nova-3',
-              subtitle: 'Word timestamps & speaker diarization',
-              type: TranscriptionProviderType.deepgramNova3,
-              badge: 'High Accuracy',
-              icon: Icons.mic_rounded,
-              iconColor: Colors.purpleAccent,
-              hasKey: keysState.deepgramKey?.isNotEmpty == true,
-              isDark: isDark,
-              cardBg: cardBg,
-              borderCol: borderCol,
-              textPrimary: textPrimary,
             ),
             const SizedBox(height: 22),
 
@@ -703,38 +747,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             _buildSectionTitle('Chunking & Processing Strategy', Icons.dashboard_customize_rounded, textPrimary),
             const SizedBox(height: 8),
             _buildProcessingStrategySelector(cardBg, borderCol, textPrimary, textSecondary, isDark),
-            const SizedBox(height: 22),
-
-            // --- Translation Target ---
-            _buildSectionTitle('Translation Mode (Stage 2)', Icons.g_translate_rounded, textPrimary),
-            const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-              decoration: BoxDecoration(
-                color: cardBg,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: borderCol),
-              ),
-              child: DropdownButtonHideUnderline(
-                child: DropdownButton<TranslationModelType>(
-                  value: _selectedTranslationModel,
-                  dropdownColor: cardBg,
-                  isExpanded: true,
-                  items: TranslationModelType.values.map((m) {
-                    return DropdownMenuItem<TranslationModelType>(
-                      value: m,
-                      child: Text(
-                        m.displayName,
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: textPrimary),
-                      ),
-                    );
-                  }).toList(),
-                  onChanged: (val) {
-                    if (val != null) setState(() => _selectedTranslationModel = val);
-                  },
-                ),
-              ),
-            ),
             const SizedBox(height: 26),
 
             // --- Incomplete Run Recovery Banner (if prior run stopped midway) ---
@@ -944,7 +956,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   ) {
     return Column(
       children: ProcessingStrategy.values.map((strategy) {
-        final isSupported = strategy.isSupportedBy(_selectedProvider);
+        final isSupported = strategy != ProcessingStrategy.largeChunk;
         final isSelected = strategy == _selectedProcessingStrategy;
         final isParallel = strategy == ProcessingStrategy.parallel;
         final isLarge = strategy == ProcessingStrategy.largeChunk;
@@ -1212,120 +1224,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           const SizedBox(width: 5),
           Text(label, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppTheme.accentCyan)),
         ],
-      ),
-    );
-  }
-
-  Widget _buildProviderCard({
-    required String title,
-    required String subtitle,
-    required TranscriptionProviderType type,
-    required String badge,
-    required IconData icon,
-    required Color iconColor,
-    required bool hasKey,
-    required bool isDark,
-    required Color cardBg,
-    required Color borderCol,
-    required Color textPrimary,
-  }) {
-    final isSelected = _selectedProvider == type;
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      decoration: BoxDecoration(
-        color: isSelected
-            ? (isDark ? const Color(0xFF1B2438) : const Color(0xFFEEF2FF))
-            : cardBg,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: isSelected ? AppTheme.primaryViolet : borderCol,
-          width: isSelected ? 1.8 : 1.0,
-        ),
-      ),
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          onTap: () => setState(() {
-            _selectedProvider = type;
-            if (!_selectedProcessingStrategy.isSupportedBy(type)) {
-              _selectedProcessingStrategy = ProcessingStrategy.parallel;
-            }
-          }),
-          borderRadius: BorderRadius.circular(16),
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Row(
-              children: [
-                Container(
-                  width: 42,
-                  height: 42,
-                  decoration: BoxDecoration(
-                    color: iconColor.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Icon(icon, color: iconColor, size: 22),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              title,
-                              style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15, color: textPrimary),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: AppTheme.primaryViolet.withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              badge,
-                              style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: AppTheme.accentCyan),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        subtitle,
-                        style: TextStyle(fontSize: 12, color: isDark ? Colors.white54 : Colors.black54),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: hasKey
-                        ? (isDark ? const Color(0xFF064E3B) : const Color(0xFFDCFCE7))
-                        : (isDark ? const Color(0xFF7C2D12) : const Color(0xFFFEF3C7)),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    hasKey ? 'Key Ready' : 'No Key',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: hasKey
-                          ? (isDark ? Colors.greenAccent : const Color(0xFF15803D))
-                          : (isDark ? Colors.orangeAccent : const Color(0xFFB45309)),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
       ),
     );
   }
