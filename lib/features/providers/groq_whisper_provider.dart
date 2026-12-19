@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:http_parser/http_parser.dart';
+import 'provider_http_exception.dart';
 import 'transcription_provider.dart';
 
 class GroqWhisperProvider implements BaseTranscriptionProvider {
@@ -124,7 +125,12 @@ class GroqWhisperProvider implements BaseTranscriptionProvider {
     String? sourceLanguage,
     String? prompt,
     double? chunkDurationSeconds,
+    String? modelOverride,
+    bool retryOnRateLimit = true,
   }) async {
+    final activeModel = (modelOverride != null && modelOverride.trim().isNotEmpty)
+        ? modelOverride.trim()
+        : modelId;
     final file = File(audioChunkPath);
     if (!await file.exists()) {
       throw TranscriptionException(provider: name, message: 'Audio chunk file not found: $audioChunkPath');
@@ -134,7 +140,7 @@ class GroqWhisperProvider implements BaseTranscriptionProvider {
     final cleanPrompt = sanitizeWhisperPrompt(prompt);
 
     int attempts = 0;
-    const int maxAttempts = 4;
+    final int maxAttempts = retryOnRateLimit ? 4 : 1;
     Duration backoff = const Duration(seconds: 2);
 
     while (attempts < maxAttempts) {
@@ -146,7 +152,7 @@ class GroqWhisperProvider implements BaseTranscriptionProvider {
             filename: 'chunk.mp3',
             contentType: MediaType('audio', 'mpeg'),
           ),
-          'model': modelId,
+          'model': activeModel,
           'response_format': 'verbose_json',
           'temperature': '0.0',
           if (normalizedLang.isNotEmpty) 'language': normalizedLang,
@@ -196,6 +202,19 @@ class GroqWhisperProvider implements BaseTranscriptionProvider {
             durationSeconds: durationSec,
           );
         } else if (response.statusCode == 429) {
+          if (!retryOnRateLimit) {
+            throw ProviderHttpException(
+              providerId: 'groq',
+              modelId: activeModel,
+              statusCode: 429,
+              message: response.data?.toString() ?? 'Rate limit exceeded (HTTP 429)',
+              headers: response.headers.map,
+              retryAfterMs: ProviderHttpException.parseRetryAfterMs(
+                response.headers.map,
+                response.data?.toString(),
+              ),
+            );
+          }
           if (attempts >= maxAttempts) {
             throw TranscriptionException(
               provider: name,
@@ -207,6 +226,15 @@ class GroqWhisperProvider implements BaseTranscriptionProvider {
           backoff *= 2;
           continue;
         } else {
+          if (!retryOnRateLimit) {
+            throw ProviderHttpException(
+              providerId: 'groq',
+              modelId: activeModel,
+              statusCode: response.statusCode,
+              message: 'Groq API error: ${response.data}',
+              headers: response.headers.map,
+            );
+          }
           throw TranscriptionException(
             provider: name,
             statusCode: response.statusCode,
@@ -214,6 +242,13 @@ class GroqWhisperProvider implements BaseTranscriptionProvider {
           );
         }
       } on DioException catch (e) {
+        if (!retryOnRateLimit) {
+          throw ProviderHttpException.fromDioException(
+            providerId: 'groq',
+            modelId: activeModel,
+            error: e,
+          );
+        }
         if (e.response?.statusCode == 429 && attempts < maxAttempts) {
           await Future.delayed(backoff);
           backoff *= 2;
