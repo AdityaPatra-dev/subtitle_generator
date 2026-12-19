@@ -11,6 +11,12 @@ abstract class SecureStorageService {
   Future<String?> getDeepgramKey();
   Future<void> deleteDeepgramKey();
 
+  Future<void> saveKeySecret(String keyId, String secret);
+  Future<String?> getKeySecret(String keyId);
+  Future<void> deleteKeySecret(String keyId);
+  Future<Map<String, String>> getAllKeySecrets();
+  Future<void> clearAllKeySecrets();
+
   Future<String?> getDeviceId();
   Future<void> saveDeviceId(String deviceId);
 

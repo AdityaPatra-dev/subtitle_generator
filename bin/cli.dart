@@ -53,6 +53,21 @@ class CliSecureStorage extends SecureStorageService {
 
   @override
   Future<void> purgeAllCredentials() async {}
+
+  @override
+  Future<void> clearAllKeySecrets() async {}
+
+  @override
+  Future<void> deleteKeySecret(String keyId) async {}
+
+  @override
+  Future<Map<String, String>> getAllKeySecrets() async => {};
+
+  @override
+  Future<String?> getKeySecret(String keyId) async => null;
+
+  @override
+  Future<void> saveKeySecret(String keyId, String secret) async {}
 }
 
 void printBanner() {

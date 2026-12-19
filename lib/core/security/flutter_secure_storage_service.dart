@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'secure_storage_service.dart';
@@ -8,6 +9,7 @@ class FlutterSecureStorageService implements SecureStorageService {
   static const String _keyGroq = 'byok_groq_api_key';
   static const String _keyGemini = 'byok_gemini_api_key';
   static const String _keyDeepgram = 'byok_deepgram_api_key';
+  static const String _keyMultiSecrets = 'provider_key_secrets_v2';
   static const String _keyDeviceId = 'app_device_uuid';
 
   FlutterSecureStorageService([FlutterSecureStorage? storage])
@@ -72,6 +74,44 @@ class FlutterSecureStorageService implements SecureStorageService {
   @override
   Future<void> deleteDeepgramKey() async {
     await _storage.delete(key: _keyDeepgram);
+  }
+
+  @override
+  Future<Map<String, String>> getAllKeySecrets() async {
+    final raw = await _storage.read(key: _keyMultiSecrets);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      return decoded.map((k, v) => MapEntry(k, v.toString()));
+    } catch (_) {
+      return {};
+    }
+  }
+
+  @override
+  Future<void> saveKeySecret(String keyId, String secret) async {
+    final map = await getAllKeySecrets();
+    map[keyId] = secret.trim();
+    await _storage.write(key: _keyMultiSecrets, value: jsonEncode(map));
+  }
+
+  @override
+  Future<String?> getKeySecret(String keyId) async {
+    final map = await getAllKeySecrets();
+    return map[keyId];
+  }
+
+  @override
+  Future<void> deleteKeySecret(String keyId) async {
+    final map = await getAllKeySecrets();
+    if (map.remove(keyId) != null) {
+      await _storage.write(key: _keyMultiSecrets, value: jsonEncode(map));
+    }
+  }
+
+  @override
+  Future<void> clearAllKeySecrets() async {
+    await _storage.delete(key: _keyMultiSecrets);
   }
 
   @override
