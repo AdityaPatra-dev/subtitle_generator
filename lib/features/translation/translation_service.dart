@@ -3,6 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart';
 import '../../core/constants/enums.dart';
+import '../providers/cloudflare_provider.dart';
+import '../providers/key_pool_router.dart';
+import '../providers/openai_compatible_provider.dart';
+import '../providers/provider_http_exception.dart';
 
 class TranslationSegmentInput {
   final int id;
@@ -56,6 +60,196 @@ RULES:
 6. If a segment contains non-speech indicators like [Music], [Laughter], or (Applause), translate or preserve the bracketed notation cleanly.
 7. Return strictly valid JSON adhering to the provided schema with NO conversational chatter or markdown fences.$rtlNote
 ''';
+  }
+
+  /// Translates all [segments] using [KeyPoolRouter] for multi-key rotation,
+  /// persisted cooldowns, and priority-ordered provider fallback.
+  Future<({List<TranslationSegmentOutput> outputs, String usedSummary})> translateSegmentsAuto({
+    required List<TranslationSegmentInput> segments,
+    required KeyPoolRouter router,
+    TargetLanguage targetLanguage = TargetLanguage.en,
+    int batchSize = 35,
+    void Function(String status)? onStatus,
+    Future<void> Function(List<TranslationSegmentOutput> batchOutputs)? onBatchCompleted,
+  }) async {
+    if (segments.isEmpty) {
+      return (outputs: <TranslationSegmentOutput>[], usedSummary: 'none');
+    }
+
+    final systemPrompt = buildSystemPrompt(
+      targetLanguage.displayName,
+      isCjk: targetLanguage.isCjk,
+      isRtl: targetLanguage.isRtl,
+    );
+
+    final List<TranslationSegmentOutput> allResults = [];
+    final Set<String> usedProviders = {};
+    String previousContext = '';
+
+    for (int i = 0; i < segments.length; i += batchSize) {
+      final batch = segments.sublist(
+        i,
+        (i + batchSize > segments.length) ? segments.length : i + batchSize,
+      );
+      final batchResult = await _translateBatchAutoWithSplit(
+        batch: batch,
+        router: router,
+        previousContext: previousContext,
+        systemPrompt: systemPrompt,
+        targetLanguageName: targetLanguage.displayName,
+        onStatus: onStatus,
+      );
+      if (onBatchCompleted != null) {
+        await onBatchCompleted(batchResult.outputs);
+      }
+      allResults.addAll(batchResult.outputs);
+      usedProviders.addAll(batchResult.usedProviders);
+
+      if (batchResult.outputs.length >= 2) {
+        previousContext =
+            '${batchResult.outputs[batchResult.outputs.length - 2].translation} ${batchResult.outputs.last.translation}';
+      } else if (batchResult.outputs.isNotEmpty) {
+        previousContext = batchResult.outputs.last.translation;
+      }
+    }
+
+    return (
+      outputs: allResults,
+      usedSummary: usedProviders.isEmpty ? 'auto' : usedProviders.join(', '),
+    );
+  }
+
+  Future<({List<TranslationSegmentOutput> outputs, Set<String> usedProviders})>
+      _translateBatchAutoWithSplit({
+    required List<TranslationSegmentInput> batch,
+    required KeyPoolRouter router,
+    required String previousContext,
+    required String systemPrompt,
+    required String targetLanguageName,
+    void Function(String status)? onStatus,
+    int splitDepth = 0,
+  }) async {
+    final batchIds = batch.map((s) => s.id).toList();
+    final userContent = jsonEncode({
+      if (previousContext.isNotEmpty) 'dialogueContext': previousContext,
+      'instructions':
+          'Translate each segment into natural $targetLanguageName following BBC/Netflix standards. Return strictly JSON with format {"translations": [{"id": 1, "translation": "..."}]}.',
+      'segments': batch.map((s) => s.toJson()).toList(),
+    });
+
+    try {
+      final routed = await router.executeWithRotation<List<TranslationSegmentOutput>>(
+        modality: 'translation',
+        onStatus: onStatus,
+        task: (candidate) async {
+          final kind = candidate.provider.kind;
+          if (kind == 'gemini') {
+            try {
+              return await _translateBatchGemini(
+                batch: batch,
+                batchIds: batchIds,
+                apiKey: candidate.secret,
+                previousContext: previousContext,
+                systemPrompt: systemPrompt,
+              );
+            } on DioException catch (e) {
+              throw ProviderHttpException.fromDioException(
+                providerId: candidate.provider.id,
+                modelId: candidate.model.modelId,
+                error: e,
+              );
+            }
+          }
+
+          String rawText;
+          if (kind == 'cloudflare') {
+            rawText = await CloudflareProvider(_dio).chatCompletion(
+              accountId: candidate.keyEntry.accountId ?? '',
+              apiToken: candidate.secret,
+              modelId: candidate.model.modelId,
+              systemPrompt: systemPrompt,
+              userPrompt: userContent,
+              baseUrl: candidate.provider.baseUrl,
+            );
+          } else {
+            rawText = await OpenAiCompatibleProvider(_dio).chatCompletion(
+              providerId: candidate.provider.id,
+              baseUrl: candidate.provider.baseUrl,
+              apiKey: candidate.secret,
+              modelId: candidate.model.modelId,
+              systemPrompt: systemPrompt,
+              userPrompt: userContent,
+            );
+          }
+
+          final parsed = _extractJsonMap(rawText);
+          return _validateAndParseResponse(
+            expectedIds: batchIds,
+            jsonResponse: parsed,
+            batch: batch,
+          );
+        },
+      );
+
+      return (
+        outputs: routed.value,
+        usedProviders: {'${routed.usedCandidate.provider.name}:${routed.usedCandidate.model.modelId}'},
+      );
+    } catch (e) {
+      if (splitDepth < 2 && batch.length > 10) {
+        final mid = batch.length ~/ 2;
+        final p1 = await _translateBatchAutoWithSplit(
+          batch: batch.sublist(0, mid),
+          router: router,
+          previousContext: previousContext,
+          systemPrompt: systemPrompt,
+          targetLanguageName: targetLanguageName,
+          onStatus: onStatus,
+          splitDepth: splitDepth + 1,
+        );
+        final p2 = await _translateBatchAutoWithSplit(
+          batch: batch.sublist(mid),
+          router: router,
+          previousContext: previousContext,
+          systemPrompt: systemPrompt,
+          targetLanguageName: targetLanguageName,
+          onStatus: onStatus,
+          splitDepth: splitDepth + 1,
+        );
+        return (
+          outputs: [...p1.outputs, ...p2.outputs],
+          usedProviders: {...p1.usedProviders, ...p2.usedProviders},
+        );
+      }
+      rethrow;
+    }
+  }
+
+  Map<String, dynamic> _extractJsonMap(String rawText) {
+    var cleaned = rawText
+        .replaceAll(RegExp(r'<think>[\s\S]*?</think>', caseSensitive: false), '')
+        .trim();
+    if (cleaned.startsWith('```')) {
+      cleaned = cleaned
+          .replaceFirst(RegExp(r'^```(?:json)?\s*', caseSensitive: false), '')
+          .replaceFirst(RegExp(r'\s*```$'), '')
+          .trim();
+    }
+    try {
+      final decoded = jsonDecode(cleaned);
+      if (decoded is Map<String, dynamic>) return decoded;
+      if (decoded is List) return {'translations': decoded};
+    } catch (_) {
+      final firstBrace = cleaned.indexOf('{');
+      final lastBrace = cleaned.lastIndexOf('}');
+      if (firstBrace != -1 && lastBrace > firstBrace) {
+        try {
+          final decoded = jsonDecode(cleaned.substring(firstBrace, lastBrace + 1));
+          if (decoded is Map<String, dynamic>) return decoded;
+        } catch (_) {}
+      }
+    }
+    throw const FormatException('Model response did not contain valid JSON');
   }
 
   /// Translates a full list of segments in batches of 60 to 80 segments

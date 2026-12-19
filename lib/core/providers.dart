@@ -9,6 +9,7 @@ import 'storage/database.dart';
 import '../features/media/media_engine.dart';
 import '../features/media/process_media_engine.dart';
 import '../features/media/ffmpeg_kit_media_engine.dart';
+import '../features/providers/key_pool_router.dart';
 import '../features/translation/translation_service.dart';
 import '../features/transcription/pipeline_coordinator.dart';
 
@@ -45,6 +46,16 @@ final translationServiceProvider = Provider<TranslationService>((ref) {
   return TranslationService();
 });
 
+// Key Pool Router Provider (FreeLLMAPI-style rotation & persisted cooldowns)
+final keyPoolRouterProvider = Provider<KeyPoolRouter>((ref) {
+  final router = KeyPoolRouter(
+    db: ref.watch(databaseProvider),
+    secureStorage: ref.watch(secureStorageProvider),
+  );
+  router.migrateLegacyKeysIfNeeded();
+  return router;
+});
+
 // Pipeline Coordinator Provider
 final pipelineCoordinatorProvider = Provider<PipelineCoordinator>((ref) {
   return PipelineCoordinator(
@@ -53,7 +64,25 @@ final pipelineCoordinatorProvider = Provider<PipelineCoordinator>((ref) {
     secureStorage: ref.watch(secureStorageProvider),
     translationService: ref.watch(translationServiceProvider),
     audioCacheManager: ref.watch(audioCacheManagerProvider),
+    keyPoolRouter: ref.watch(keyPoolRouterProvider),
   );
+});
+
+// AI Providers, Keys, Models & Cooldown Streams
+final aiProvidersStreamProvider = StreamProvider<List<AiProviderEntry>>((ref) {
+  return ref.watch(databaseProvider).watchAllProviders();
+});
+
+final apiKeyEntriesStreamProvider = StreamProvider<List<ApiKeyEntry>>((ref) {
+  return ref.watch(databaseProvider).watchAllApiKeys();
+});
+
+final providerModelsStreamProvider = StreamProvider<List<ProviderModelEntry>>((ref) {
+  return ref.watch(databaseProvider).watchAllProviderModels();
+});
+
+final cooldownsStreamProvider = StreamProvider<List<RateLimitCooldownEntry>>((ref) {
+  return ref.watch(databaseProvider).watchAllCooldowns();
 });
 
 // Stream Providers

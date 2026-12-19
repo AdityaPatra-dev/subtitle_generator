@@ -11,9 +11,13 @@ import '../../core/services/audio_cache_manager.dart';
 import '../../core/storage/database.dart';
 import '../audio_processing/vad_chunk_calculator.dart';
 import '../media/media_engine.dart';
+import '../providers/cloudflare_provider.dart';
 import '../providers/deepgram_provider.dart';
 import '../providers/gemini_provider.dart';
 import '../providers/groq_whisper_provider.dart';
+import '../providers/key_pool_router.dart';
+import '../providers/openai_compatible_provider.dart';
+import '../providers/provider_http_exception.dart';
 import '../providers/transcription_provider.dart';
 import '../subtitles/subtitle_cue.dart';
 import '../subtitles/subtitle_line_breaker.dart';
@@ -78,6 +82,9 @@ class PipelineCoordinator {
   final GroqWhisperProvider groqProvider = GroqWhisperProvider();
   final GeminiProvider geminiProvider = GeminiProvider();
   final DeepgramNovaProvider deepgramProvider = DeepgramNovaProvider();
+  final CloudflareProvider cloudflareProvider = CloudflareProvider();
+  final OpenAiCompatibleProvider openAiCompatibleProvider = OpenAiCompatibleProvider();
+  final KeyPoolRouter keyPoolRouter;
 
   PipelineCoordinator({
     required this.db,
@@ -85,9 +92,12 @@ class PipelineCoordinator {
     required this.secureStorage,
     required this.translationService,
     AudioCacheManager? audioCacheManager,
-  }) : audioCacheManager = audioCacheManager ?? AudioCacheManager();
+    KeyPoolRouter? keyPoolRouter,
+  })  : audioCacheManager = audioCacheManager ?? AudioCacheManager(),
+        keyPoolRouter = keyPoolRouter ?? KeyPoolRouter(db: db, secureStorage: secureStorage);
 
-  /// Starts processing a video file with resilient checkpointing & audio caching
+  /// Starts processing a video file with resilient checkpointing, audio caching,
+  /// and FreeLLMAPI-style multi-key / multi-provider auto-rotation.
   Stream<PipelineProgress> processVideo({
     required String videoPath,
     String? originalFilename,
@@ -96,8 +106,10 @@ class PipelineCoordinator {
     TargetLanguage targetLang = TargetLanguage.en,
     SpeechProfile speechProfile = SpeechProfile.standardBalanced,
     ProcessingStrategy processingStrategy = ProcessingStrategy.parallel,
-    required TranscriptionProviderType providerType,
-    required TranslationModelType translationModel,
+    TranscriptionProviderType providerType = TranscriptionProviderType.groqWhisperLargeV3,
+    TranslationModelType translationModel = TranslationModelType.gemini25Flash,
+    bool translateEnabled = true,
+    bool autoRoute = true,
     required String tempWorkDir,
     required String outputDir,
     bool exportVtt = true,
@@ -120,31 +132,44 @@ class PipelineCoordinator {
       return Duration(milliseconds: remainingMs);
     }
 
-    // Retrieve BYOK API Key
-    String? apiKey;
-    switch (providerType) {
-      case TranscriptionProviderType.groqWhisperLargeV3:
-        apiKey = await secureStorage.getGroqKey();
-        break;
-      case TranscriptionProviderType.gemini25Transcribe:
-        apiKey = await secureStorage.getGeminiKey();
-        break;
-      case TranscriptionProviderType.deepgramNova3:
-        apiKey = await secureStorage.getDeepgramKey();
-        break;
-    }
-
-    if (apiKey == null || apiKey.trim().isEmpty) {
-      throw Exception('Missing API key for provider ${providerType.displayName}. Please add it in Settings.');
-    }
-    final activeApiKey = apiKey;
-
-    // Retrieve Translation API Key (if translating)
+    String? activeApiKey;
     String? translationApiKey;
-    if (translationModel == TranslationModelType.gemini25Flash) {
-      translationApiKey = await secureStorage.getGeminiKey();
-    } else if (translationModel == TranslationModelType.groqLlama3370b) {
-      translationApiKey = await secureStorage.getGroqKey();
+    final Set<String> usedTranscriptionProviders = {};
+    String usedTranslationSummary = translateEnabled ? 'auto' : 'none';
+
+    if (autoRoute) {
+      await keyPoolRouter.migrateLegacyKeysIfNeeded();
+      final healthyCount = await keyPoolRouter.countHealthyKeysForModality('transcription');
+      if (healthyCount == 0) {
+        throw Exception(
+          'No active transcription API keys found (or all keys are failing/cooling down). Add API keys in Settings.',
+        );
+      }
+    } else {
+      // Legacy single-key path
+      String? apiKey;
+      switch (providerType) {
+        case TranscriptionProviderType.groqWhisperLargeV3:
+          apiKey = await secureStorage.getGroqKey();
+          break;
+        case TranscriptionProviderType.gemini25Transcribe:
+          apiKey = await secureStorage.getGeminiKey();
+          break;
+        case TranscriptionProviderType.deepgramNova3:
+          apiKey = await secureStorage.getDeepgramKey();
+          break;
+      }
+
+      if (apiKey == null || apiKey.trim().isEmpty) {
+        throw Exception('Missing API key for provider ${providerType.displayName}. Please add it in Settings.');
+      }
+      activeApiKey = apiKey;
+
+      if (translationModel == TranslationModelType.gemini25Flash) {
+        translationApiKey = await secureStorage.getGeminiKey();
+      } else if (translationModel == TranslationModelType.groqLlama3370b) {
+        translationApiKey = await secureStorage.getGroqKey();
+      }
     }
 
     // 1. Initial State: Determine or Resume Job
@@ -171,8 +196,8 @@ class PipelineCoordinator {
         audioStreamIndex: Value(audioStreamIndex),
         sourceLanguage: sourceLang.bcp47,
         targetLanguage: Value(targetLang.bcp47),
-        provider: providerType.name,
-        translationModel: translationModel.name,
+        provider: autoRoute ? 'auto' : providerType.name,
+        translationModel: autoRoute ? (translateEnabled ? 'auto' : 'none') : translationModel.name,
         status: JobStatus.pending.name,
         createdAt: BigInt.from(now),
         updatedAt: BigInt.from(now),
@@ -181,8 +206,8 @@ class PipelineCoordinator {
       await db.updateJob(JobsCompanion(
         id: Value(jobId),
         status: Value(JobStatus.pending.name),
-        provider: Value(providerType.name),
-        translationModel: Value(translationModel.name),
+        provider: Value(autoRoute ? 'auto' : providerType.name),
+        translationModel: Value(autoRoute ? (translateEnabled ? 'auto' : 'none') : translationModel.name),
         sourceLanguage: Value(sourceLang.bcp47),
         targetLanguage: Value(targetLang.bcp47),
         updatedAt: Value(BigInt.from(now)),
@@ -430,9 +455,15 @@ class PipelineCoordinator {
       provider: providerType,
       strategy: processingStrategy,
     );
-    final int concurrency = (totalChunks > 1 && chunkConfig.maxConcurrency > 1)
-        ? chunkConfig.maxConcurrency
-        : 1;
+    int concurrency;
+    if (autoRoute && processingStrategy != ProcessingStrategy.sequential && totalChunks > 1) {
+      final healthyCount = await keyPoolRouter.countHealthyKeysForModality('transcription');
+      concurrency = healthyCount.clamp(1, 4);
+    } else {
+      concurrency = (totalChunks > 1 && chunkConfig.maxConcurrency > 1)
+          ? chunkConfig.maxConcurrency
+          : 1;
+    }
 
     final progressController = StreamController<PipelineProgress>();
     int completedCount = totalChunks - pendingChunkIndices.length;
@@ -455,7 +486,9 @@ class PipelineCoordinator {
           currentChunk: chunkIdx + 1,
           totalChunks: totalChunks,
           progressPercent: curProgress,
-          statusMessage: 'Transcribing chunk ${chunkIdx + 1} of $totalChunks$workerTag with ${providerType.displayName}...',
+          statusMessage: autoRoute
+              ? 'Transcribing chunk ${chunkIdx + 1} of $totalChunks$workerTag (Auto-Router)...'
+              : 'Transcribing chunk ${chunkIdx + 1} of $totalChunks$workerTag with ${providerType.displayName}...',
           elapsedTime: stopwatch.elapsed,
           estimatedRemainingTime: computeEta(curProgress),
           extractedAudioSizeBytes: extractedAudioBytes,
@@ -465,32 +498,121 @@ class PipelineCoordinator {
         const maxChunkAttempts = 4;
         for (int attempt = 1; attempt <= maxChunkAttempts; attempt++) {
           try {
-            switch (providerType) {
-              case TranscriptionProviderType.groqWhisperLargeV3:
-                result = await groqProvider.transcribeChunk(
-                  audioChunkPath: chunkPath,
-                  apiKey: activeApiKey,
-                  sourceLanguage: sourceLang.bcp47,
-                  prompt: null, // Whisper is an acoustic model, not an LLM. Passing instruction promptHint corrupts speech decoding.
-                );
-                break;
-              case TranscriptionProviderType.gemini25Transcribe:
-                result = await geminiProvider.transcribeChunk(
-                  audioChunkPath: chunkPath,
-                  apiKey: activeApiKey,
-                  sourceLanguage: sourceLang.bcp47,
-                  prompt: speechProfile.promptHint,
-                  chunkDurationSeconds: chunkRecord.durationSeconds,
-                );
-                break;
-              case TranscriptionProviderType.deepgramNova3:
-                result = await deepgramProvider.transcribeChunk(
-                  audioChunkPath: chunkPath,
-                  apiKey: activeApiKey,
-                  sourceLanguage: sourceLang.bcp47,
-                  prompt: speechProfile.promptHint,
-                );
-                break;
+            if (autoRoute) {
+              final routed = await keyPoolRouter.executeWithRotation<TranscriptionResult>(
+                modality: 'transcription',
+                onStatus: (msg) {
+                  progressController.add(PipelineProgress(
+                    jobId: jobId,
+                    status: JobStatus.transcribing,
+                    currentChunk: chunkIdx + 1,
+                    totalChunks: totalChunks,
+                    progressPercent: curProgress,
+                    statusMessage: 'Chunk ${chunkIdx + 1}/$totalChunks$workerTag: $msg',
+                    elapsedTime: stopwatch.elapsed,
+                    estimatedRemainingTime: computeEta(curProgress),
+                    extractedAudioSizeBytes: extractedAudioBytes,
+                  ));
+                },
+                task: (candidate) async {
+                  final kind = candidate.provider.kind;
+                  try {
+                    switch (kind) {
+                      case 'groq':
+                        return await groqProvider.transcribeChunk(
+                          audioChunkPath: chunkPath,
+                          apiKey: candidate.secret,
+                          sourceLanguage: sourceLang.bcp47,
+                          prompt: null,
+                          chunkDurationSeconds: chunkRecord.durationSeconds,
+                          modelOverride: candidate.model.modelId,
+                          retryOnRateLimit: false,
+                        );
+                      case 'cloudflare':
+                        return await cloudflareProvider.transcribeChunk(
+                          audioChunkPath: chunkPath,
+                          accountId: candidate.keyEntry.accountId ?? '',
+                          apiToken: candidate.secret,
+                          modelId: candidate.model.modelId,
+                          sourceLanguage: sourceLang.bcp47,
+                          baseUrl: candidate.provider.baseUrl,
+                          chunkDurationSeconds: chunkRecord.durationSeconds,
+                        );
+                      case 'gemini':
+                        return await geminiProvider.transcribeChunk(
+                          audioChunkPath: chunkPath,
+                          apiKey: candidate.secret,
+                          sourceLanguage: sourceLang.bcp47,
+                          prompt: speechProfile.promptHint,
+                          chunkDurationSeconds: chunkRecord.durationSeconds,
+                        );
+                      case 'deepgram':
+                        return await deepgramProvider.transcribeChunk(
+                          audioChunkPath: chunkPath,
+                          apiKey: candidate.secret,
+                          sourceLanguage: sourceLang.bcp47,
+                          prompt: speechProfile.promptHint,
+                        );
+                      default:
+                        return await openAiCompatibleProvider.transcribeChunk(
+                          providerId: candidate.provider.id,
+                          baseUrl: candidate.provider.baseUrl,
+                          apiKey: candidate.secret,
+                          modelId: candidate.model.modelId,
+                          audioChunkPath: chunkPath,
+                          sourceLanguage: sourceLang.bcp47,
+                          chunkDurationSeconds: chunkRecord.durationSeconds,
+                        );
+                    }
+                  } on TranscriptionException catch (e) {
+                    throw ProviderHttpException(
+                      providerId: candidate.provider.id,
+                      modelId: candidate.model.modelId,
+                      statusCode: e.statusCode,
+                      message: e.message,
+                    );
+                  } on DioException catch (e) {
+                    throw ProviderHttpException.fromDioException(
+                      providerId: candidate.provider.id,
+                      modelId: candidate.model.modelId,
+                      error: e,
+                    );
+                  }
+                },
+              );
+              result = routed.value;
+              usedTranscriptionProviders.add(
+                '${routed.usedCandidate.provider.name}:${routed.usedCandidate.model.modelId}',
+              );
+            } else {
+              final legacyKey = activeApiKey!;
+              switch (providerType) {
+                case TranscriptionProviderType.groqWhisperLargeV3:
+                  result = await groqProvider.transcribeChunk(
+                    audioChunkPath: chunkPath,
+                    apiKey: legacyKey,
+                    sourceLanguage: sourceLang.bcp47,
+                    prompt: null,
+                  );
+                  break;
+                case TranscriptionProviderType.gemini25Transcribe:
+                  result = await geminiProvider.transcribeChunk(
+                    audioChunkPath: chunkPath,
+                    apiKey: legacyKey,
+                    sourceLanguage: sourceLang.bcp47,
+                    prompt: speechProfile.promptHint,
+                    chunkDurationSeconds: chunkRecord.durationSeconds,
+                  );
+                  break;
+                case TranscriptionProviderType.deepgramNova3:
+                  result = await deepgramProvider.transcribeChunk(
+                    audioChunkPath: chunkPath,
+                    apiKey: legacyKey,
+                    sourceLanguage: sourceLang.bcp47,
+                    prompt: speechProfile.promptHint,
+                  );
+                  break;
+              }
             }
             break;
           } catch (err) {
@@ -628,7 +750,11 @@ class PipelineCoordinator {
     final isSameLanguage = sourceLang.bcp47.isNotEmpty &&
         sourceLang.bcp47.toLowerCase().split('-').first == targetLang.bcp47.toLowerCase().split('-').first;
 
-    if (isSameLanguage && translationModel != TranslationModelType.none) {
+    final bool shouldTranslate = autoRoute
+        ? translateEnabled
+        : (translationModel != TranslationModelType.none && translationApiKey != null);
+
+    if (isSameLanguage && shouldTranslate) {
       // Zero-Token Intelligent Bypass: Source language matches target language
       yield PipelineProgress(
         jobId: jobId,
@@ -641,17 +767,19 @@ class PipelineCoordinator {
         estimatedRemainingTime: computeEta(0.85),
         extractedAudioSizeBytes: extractedAudioBytes,
       );
-    } else if (translationModel != TranslationModelType.none && translationApiKey != null) {
+      usedTranslationSummary = 'bypass (same language)';
+    } else if (shouldTranslate) {
       await _updateJobStatus(jobId, JobStatus.translating);
-      // Cooldown to let Gemini rolling window clear after transcription calls
-      await Future.delayed(const Duration(seconds: 2));
+      await Future.delayed(const Duration(milliseconds: 500));
       yield PipelineProgress(
         jobId: jobId,
         status: JobStatus.translating,
         currentChunk: totalChunks,
         totalChunks: totalChunks,
         progressPercent: 0.85,
-        statusMessage: 'Translating subtitles to ${targetLang.displayName} with ${translationModel.displayName}...',
+        statusMessage: autoRoute
+            ? 'Translating subtitles to ${targetLang.displayName} (Auto-Router)...'
+            : 'Translating subtitles to ${targetLang.displayName} with ${translationModel.displayName}...',
         elapsedTime: stopwatch.elapsed,
         estimatedRemainingTime: computeEta(0.85),
         extractedAudioSizeBytes: extractedAudioBytes,
@@ -664,51 +792,78 @@ class PipelineCoordinator {
             .map((s) => TranslationSegmentInput(id: s.id, source: s.sourceText))
             .toList();
 
-        const maxTransAttempts = 4;
-        List<TranslationSegmentOutput>? outputs;
-        for (int attempt = 1; attempt <= maxTransAttempts; attempt++) {
+        if (autoRoute) {
           try {
-            outputs = await translationService.translateSegments(
+            final res = await translationService.translateSegmentsAuto(
               segments: inputs,
-              modelType: translationModel,
-              apiKey: translationApiKey,
+              router: keyPoolRouter,
               targetLanguage: targetLang,
+              onBatchCompleted: (batchOutputs) async {
+                for (final out in batchOutputs) {
+                  await db.updateSegmentTranslation(out.id, out.translation);
+                }
+              },
             );
-            break;
+            usedTranslationSummary = res.usedSummary;
           } catch (err) {
-            final isTransient = _isTransientNetworkError(err);
-            if (!isTransient || attempt == maxTransAttempts) {
-              final failTime = DateTime.now().millisecondsSinceEpoch;
-              await db.updateJob(JobsCompanion(
-                id: Value(jobId),
-                status: Value(JobStatus.failed.name),
-                failedStage: const Value('translating'),
-                errorMessage: Value('Translation failed: $err'),
-                interruptedAt: Value(BigInt.from(failTime)),
-                updatedAt: Value(BigInt.from(failTime)),
-              ));
-              rethrow;
-            }
-
-            final delaySec = attempt * 2;
-            yield PipelineProgress(
-              jobId: jobId,
-              status: JobStatus.translating,
-              currentChunk: totalChunks,
-              totalChunks: totalChunks,
-              progressPercent: 0.85,
-              statusMessage: 'Translation network issue. Auto-retrying in ${delaySec}s (Attempt $attempt/$maxTransAttempts)...',
-              elapsedTime: stopwatch.elapsed,
-              estimatedRemainingTime: computeEta(0.85),
-              extractedAudioSizeBytes: extractedAudioBytes,
-            );
-            await Future.delayed(Duration(seconds: delaySec));
+            final failTime = DateTime.now().millisecondsSinceEpoch;
+            await db.updateJob(JobsCompanion(
+              id: Value(jobId),
+              status: Value(JobStatus.failed.name),
+              failedStage: const Value('translating'),
+              errorMessage: Value('Translation failed: $err'),
+              interruptedAt: Value(BigInt.from(failTime)),
+              updatedAt: Value(BigInt.from(failTime)),
+            ));
+            rethrow;
           }
-        }
+        } else {
+          const maxTransAttempts = 4;
+          List<TranslationSegmentOutput>? outputs;
+          for (int attempt = 1; attempt <= maxTransAttempts; attempt++) {
+            try {
+              outputs = await translationService.translateSegments(
+                segments: inputs,
+                modelType: translationModel,
+                apiKey: translationApiKey!,
+                targetLanguage: targetLang,
+              );
+              break;
+            } catch (err) {
+              final isTransient = _isTransientNetworkError(err);
+              if (!isTransient || attempt == maxTransAttempts) {
+                final failTime = DateTime.now().millisecondsSinceEpoch;
+                await db.updateJob(JobsCompanion(
+                  id: Value(jobId),
+                  status: Value(JobStatus.failed.name),
+                  failedStage: const Value('translating'),
+                  errorMessage: Value('Translation failed: $err'),
+                  interruptedAt: Value(BigInt.from(failTime)),
+                  updatedAt: Value(BigInt.from(failTime)),
+                ));
+                rethrow;
+              }
 
-        if (outputs != null) {
-          for (final out in outputs) {
-            await db.updateSegmentTranslation(out.id, out.translation);
+              final delaySec = attempt * 2;
+              yield PipelineProgress(
+                jobId: jobId,
+                status: JobStatus.translating,
+                currentChunk: totalChunks,
+                totalChunks: totalChunks,
+                progressPercent: 0.85,
+                statusMessage: 'Translation network issue. Auto-retrying in ${delaySec}s (Attempt $attempt/$maxTransAttempts)...',
+                elapsedTime: stopwatch.elapsed,
+                estimatedRemainingTime: computeEta(0.85),
+                extractedAudioSizeBytes: extractedAudioBytes,
+              );
+              await Future.delayed(Duration(seconds: delaySec));
+            }
+          }
+
+          if (outputs != null) {
+            for (final out in outputs) {
+              await db.updateSegmentTranslation(out.id, out.translation);
+            }
           }
         }
       }
@@ -772,8 +927,12 @@ class PipelineCoordinator {
       sourceLanguage: sourceLang.bcp47,
       targetLanguage: Value(targetLang.bcp47),
       durationSeconds: videoDurationSeconds,
-      providerUsed: providerType.displayName,
-      translationModel: Value(translationModel.displayName),
+      providerUsed: autoRoute
+          ? (usedTranscriptionProviders.isEmpty
+              ? 'Auto-Router'
+              : usedTranscriptionProviders.join(', '))
+          : providerType.displayName,
+      translationModel: Value(autoRoute ? usedTranslationSummary : translationModel.displayName),
       cueCount: cues.length,
       fileSizeBytes: BigInt.from(srtSizeBytes),
       localSrtPath: srtFile.path,

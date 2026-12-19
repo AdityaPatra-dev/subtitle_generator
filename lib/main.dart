@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/providers.dart';
@@ -62,6 +63,15 @@ class MainNavigationShell extends ConsumerStatefulWidget {
 class _MainNavigationShellState extends ConsumerState<MainNavigationShell> {
   int _currentIndex = 0;
   JobEntry? _pendingResumeJob;
+
+  @override
+  void initState() {
+    super.initState();
+    const seedB64 = String.fromEnvironment('SEED_KEYS_B64');
+    if (kDebugMode && seedB64.isNotEmpty) {
+      Future.microtask(() => ref.read(keyPoolRouterProvider).seedKeysFromBase64(seedB64));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
